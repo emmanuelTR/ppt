@@ -1,0 +1,12 @@
+{
+  "title": "Test One",
+  "artist": "",
+  "sourceUrl": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+  "duration": 19.006,
+  "slides": [
+    {
+      "text": "（请编辑 song.json 添加歌词与时间轴）",
+      "startTime": 0
+    }
+  ]
+}

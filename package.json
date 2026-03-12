@@ -1,0 +1,32 @@
+{
+  "name": "church-worship-presentation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "predev": "lsof -ti :7777 | xargs kill -9 2>/dev/null || true",
+    "dev": "npm run predev && node server.js",
+    "build": "next build",
+    "start": "NODE_ENV=production node server.js",
+    "import:song": "node scripts/import-local-song.mjs",
+    "import:youtube": "node scripts/import-from-youtube.mjs",
+    "import:batch": "node scripts/import-batch.mjs",
+     "update:yt-dlp": "node scripts/update-yt-dlp.mjs",
+    "mp3-to-lyrics": "node scripts/mp3-to-lyrics.mjs",
+    "mp3-to-alignment": "node scripts/mp3-to-alignment.mjs"
+  },
+  "dependencies": {
+    "next": "^14.2.25",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17"
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  }
+}
