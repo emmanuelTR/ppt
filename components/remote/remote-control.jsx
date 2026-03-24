@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRef, useState } from "react";
 import { usePresentationSession } from "@/components/use-presentation-session";
+import { getLyricIndexForTime } from "@/lib/lyrics-engine";
 
 const STATUS_LABELS = {
   connecting: "连接中",
@@ -41,9 +42,14 @@ function ControlButton({ disabled, hint, label, onClick, tone = "default" }) {
 }
 
 export function RemoteControl() {
-  const { currentSong, library, sendAction, session, socketStatus } =
-    usePresentationSession();
-  const slides =
+  const { currentSong, library, sendAction, session, socketStatus } = usePresentationSession();
+
+  const sermon = session.sermon;
+  const sermonSlides = sermon?.slides ?? [];
+  const contentMode = session.contentMode ?? "song";
+  const controlsDisabled = socketStatus !== "connected";
+
+  const songSlides =
     currentSong?.slides?.length > 0
       ? currentSong.slides
       : (currentSong?.lyrics ?? []).map((text, index) => ({
@@ -51,20 +57,35 @@ export function RemoteControl() {
           text,
           startTime: index === 0 ? 0 : null
         }));
-  const slideText = slides[session.slideIndex]?.text ?? "暂无歌词内容";
-  const controlsDisabled = socketStatus !== "connected";
-  const contentMode = session.contentMode ?? "song";
+
+  const currentSlides =
+    contentMode === "sermon"
+      ? sermonSlides.map((slide, index) => ({
+          id: `sermon-${index}`,
+          text: `讲道投影片 ${index + 1}`,
+          imageUrl: slide.url
+        }))
+      : songSlides;
+
+  const activeSlideIndex =
+    contentMode === "sermon"
+      ? Math.min(session.sermonSlideIndex ?? 0, Math.max(currentSlides.length - 1, 0))
+      : Math.min(
+          getLyricIndexForTime(currentSlides, session.playbackPosition ?? 0),
+          Math.max(currentSlides.length - 1, 0)
+        );
+
+  const activeSlide = currentSlides[activeSlideIndex] ?? null;
   const duration = session.duration || currentSong?.duration || 0;
   const progressValue = Math.min(session.playbackPosition || 0, duration || 0);
   const volumeValue = Math.round((session.volume ?? 0.8) * 100);
-  const hasTimeline = slides.some((slide) => Number.isFinite(slide.startTime));
+  const hasTimeline = songSlides.some((slide) => Number.isFinite(slide.startTime));
 
   const [isDraggingProgress, setIsDraggingProgress] = useState(false);
   const [progressDragValue, setProgressDragValue] = useState(0);
   const isDraggingRef = useRef(false);
   const progressDragValueRef = useRef(0);
   const displayProgress = isDraggingRef.current ? progressDragValueRef.current : progressValue;
-  const contentMode = session.contentMode ?? "song";
 
   function handleProgressDragStart() {
     if (controlsDisabled) return;
@@ -82,11 +103,11 @@ export function RemoteControl() {
     sendAction("seekTo", value);
   }
 
-  function handleProgressChange(e) {
-    const v = Number(e.target.value);
-    progressDragValueRef.current = v;
-    setProgressDragValue(v);
-    if (!isDraggingRef.current) sendAction("seekTo", v);
+  function handleProgressChange(event) {
+    const value = Number(event.target.value);
+    progressDragValueRef.current = value;
+    setProgressDragValue(value);
+    if (!isDraggingRef.current) sendAction("seekTo", value);
   }
 
   return (
@@ -95,12 +116,17 @@ export function RemoteControl() {
         <section className="glass-panel rounded-[2rem] p-5">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <p className="text-[11px] uppercase tracking-[0.45em] text-sky-200/70">
-                手机遥控台
-              </p>
+              <p className="text-[11px] uppercase tracking-[0.45em] text-sky-200/70">直播遥控台</p>
               <h1 className="mt-3 text-2xl font-semibold text-white">
-                {currentSong?.title ?? "正在加载歌单"}
+                {contentMode === "sermon"
+                  ? sermon?.title ?? "讲道投影片"
+                  : currentSong?.title ?? "正在加载歌单"}
               </h1>
+              <p className="mt-2 text-sm text-slate-300/80">
+                {contentMode === "sermon"
+                  ? "同一直播窗口正在输出讲道投影片"
+                  : "同一直播窗口正在输出歌曲与同步歌词"}
+              </p>
             </div>
             <div className="rounded-full border border-white/10 bg-white/5 px-3 py-2 text-xs uppercase tracking-[0.25em] text-white/70">
               {STATUS_LABELS[socketStatus] ?? socketStatus}
@@ -110,17 +136,36 @@ export function RemoteControl() {
           <div className="mt-5 rounded-[1.5rem] border border-white/8 bg-black/20 p-4">
             <div className="flex items-center justify-between text-xs uppercase tracking-[0.35em] text-slate-300/75">
               <span>
-                第 {Math.min(session.slideIndex + 1, slides.length || 1)}/
-                {slides.length || 1} 页
+                第 {activeSlideIndex + 1}/{Math.max(currentSlides.length, 1)} 页
               </span>
-              <span>{hasTimeline ? "自动时间轴" : "手动翻页"}</span>
+              <span>
+                {contentMode === "sermon"
+                  ? "讲道投影片"
+                  : hasTimeline
+                    ? "自动时间轴"
+                    : "手动翻页"}
+              </span>
             </div>
-            <p className="display-font mt-4 whitespace-pre-line text-2xl leading-tight text-white">
-              {slideText}
-            </p>
+
+            {contentMode === "sermon" && activeSlide?.imageUrl ? (
+              <div className="mt-4 overflow-hidden rounded-[1.25rem] border border-white/8 bg-slate-950/70">
+                <img
+                  src={activeSlide.imageUrl}
+                  alt={`讲道投影片 ${activeSlideIndex + 1}`}
+                  className="h-44 w-full object-contain"
+                />
+              </div>
+            ) : null}
+
+            <div className="display-font mt-4 whitespace-pre-line text-2xl leading-tight text-white">
+              {contentMode === "sermon"
+                ? activeSlide?.text ?? "暂无讲道投影片"
+                : activeSlide?.text ?? "暂无歌词内容"}
+            </div>
+
             <div className="mt-5">
               <div className="flex items-center justify-between text-xs uppercase tracking-[0.35em] text-slate-300/75">
-                <span>播放进度</span>
+                <span>音频进度</span>
                 <span>
                   {formatTime(displayProgress)} / {formatTime(duration)}
                 </span>
@@ -140,6 +185,7 @@ export function RemoteControl() {
                 className="input-slider mt-3 w-full"
               />
             </div>
+
             <div className="mt-4">
               <div className="flex items-center justify-between text-xs uppercase tracking-[0.35em] text-slate-300/75">
                 <span>音量控制</span>
@@ -152,9 +198,7 @@ export function RemoteControl() {
                 step="1"
                 value={volumeValue}
                 disabled={controlsDisabled}
-                onChange={(event) =>
-                  sendAction("setVolume", Number(event.target.value) / 100)
-                }
+                onChange={(event) => sendAction("setVolume", Number(event.target.value) / 100)}
                 className="input-slider mt-3 w-full"
               />
             </div>
@@ -180,12 +224,7 @@ export function RemoteControl() {
             disabled={controlsDisabled}
             hint="进度"
             label="快退 5 秒"
-            onClick={() =>
-              sendAction(
-                "seekTo",
-                Math.max(0, (session.playbackPosition ?? 0) - 5)
-              )
-            }
+            onClick={() => sendAction("seekTo", Math.max(0, (session.playbackPosition ?? 0) - 5))}
           />
           <ControlButton
             disabled={controlsDisabled}
@@ -203,13 +242,13 @@ export function RemoteControl() {
           />
           <ControlButton
             disabled={controlsDisabled}
-            hint="歌词"
+            hint={contentMode === "sermon" ? "讲道" : "歌词"}
             label="上一页"
             onClick={() => sendAction("previousSlide")}
           />
           <ControlButton
             disabled={controlsDisabled}
-            hint="歌词"
+            hint={contentMode === "sermon" ? "讲道" : "歌词"}
             label="下一页"
             onClick={() => sendAction("nextSlide")}
           />
@@ -237,15 +276,15 @@ export function RemoteControl() {
           <div className="col-span-2 flex gap-3">
             <ControlButton
               disabled={controlsDisabled}
-              hint="Zoom 講道"
-              label="講道投影片"
+              hint="直播输出"
+              label="讲道模式"
               onClick={() => sendAction("setContentMode", "sermon")}
               tone={contentMode === "sermon" ? "accent" : "default"}
             />
             <ControlButton
               disabled={controlsDisabled}
-              hint="詩歌歌詞"
-              label="詩歌模式"
+              hint="直播输出"
+              label="诗歌模式"
               onClick={() => sendAction("setContentMode", "song")}
               tone={contentMode === "song" ? "accent" : "default"}
             />
@@ -254,15 +293,15 @@ export function RemoteControl() {
 
         <section className="glass-panel rounded-[2rem] p-5 text-sm text-slate-200/80">
           <div className="flex items-center justify-between gap-4">
-            <p className="font-medium text-white">歌词跳转</p>
-            <p className="text-xs uppercase tracking-[0.35em] text-slate-300/70">
-              点击任意页跳转
+            <p className="font-medium text-white">
+              {contentMode === "sermon" ? "讲道投影片目录" : "歌词跳转"}
             </p>
+            <p className="text-xs uppercase tracking-[0.35em] text-slate-300/70">点击任意页跳转</p>
           </div>
 
           <div className="mt-4 grid gap-2">
-            {slides.map((slide, index) => {
-              const active = index === session.slideIndex;
+            {currentSlides.map((slide, index) => {
+              const active = index === activeSlideIndex;
 
               return (
                 <button
@@ -279,11 +318,15 @@ export function RemoteControl() {
                   <div className="flex items-center justify-between gap-4 text-[11px] uppercase tracking-[0.35em] text-white/55">
                     <span>第 {index + 1} 页</span>
                     <span>
-                      {Number.isFinite(slide.startTime) ? formatTime(slide.startTime) : "--:--"}
+                      {contentMode === "song" && Number.isFinite(slide.startTime)
+                        ? formatTime(slide.startTime)
+                        : contentMode === "sermon"
+                          ? "讲道"
+                          : "--:--"}
                     </span>
                   </div>
                   <div className="mt-2 whitespace-pre-line text-base leading-6">
-                    {slide.text}
+                    {contentMode === "sermon" ? slide.text : slide.text}
                   </div>
                 </button>
               );
@@ -295,7 +338,7 @@ export function RemoteControl() {
           <div className="flex items-center justify-between gap-4">
             <p className="font-medium text-white">本周歌单</p>
             <Link href="/present" className="text-sky-200 hover:text-sky-100">
-              打开投影屏
+              打开直播窗口
             </Link>
           </div>
 
@@ -316,12 +359,8 @@ export function RemoteControl() {
                       : "border-white/8 bg-white/5 hover:border-sky-300/20 hover:bg-white/10"
                   }`}
                 >
-                  <div className="text-xs uppercase tracking-[0.35em] text-white/55">
-                    第 {index + 1} 首
-                  </div>
-                  <div className="mt-1 text-base font-medium">
-                    {song?.title ?? slug}
-                  </div>
+                  <div className="text-xs uppercase tracking-[0.35em] text-white/55">第 {index + 1} 首</div>
+                  <div className="mt-1 text-base font-medium">{song?.title ?? slug}</div>
                 </button>
               );
             })}

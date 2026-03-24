@@ -11,9 +11,10 @@
     "import:song": "node scripts/import-local-song.mjs",
     "import:youtube": "node scripts/import-from-youtube.mjs",
     "import:batch": "node scripts/import-batch.mjs",
-     "update:yt-dlp": "node scripts/update-yt-dlp.mjs",
+    "update:yt-dlp": "node scripts/update-yt-dlp.mjs",
     "mp3-to-lyrics": "node scripts/mp3-to-lyrics.mjs",
-    "mp3-to-alignment": "node scripts/mp3-to-alignment.mjs"
+    "mp3-to-alignment": "node scripts/mp3-to-alignment.mjs",
+    "mp3-to-lrc": "node scripts/mp3-to-lyrics.mjs"
   },
   "dependencies": {
     "next": "^14.2.25",

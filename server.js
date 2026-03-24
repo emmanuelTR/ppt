@@ -5,10 +5,6 @@ import path from "path";
 import { fileURLToPath } from "url";
 import next from "next";
 import { WebSocketServer } from "ws";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PROJECT_ROOT = path.resolve(__dirname);
-const SERMON_SLIDES_FILE = path.join(PROJECT_ROOT, "sermon-slides.json");
 import {
   createFallbackBackgroundSvg,
   createSilentWavBuffer,
@@ -16,6 +12,11 @@ import {
   getSongsDir,
   resolveSongMediaPath
 } from "./lib/song-library.js";
+import { getLyricIndexForTime, getLyricTime } from "./lib/lyrics-engine.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(__dirname);
+const SERMON_SLIDES_FILE = path.join(PROJECT_ROOT, "sermon-slides.json");
 
 const dev = process.env.NODE_ENV !== "production";
 const hostname = "0.0.0.0";
@@ -27,6 +28,7 @@ const silentAudioBuffer = createSilentWavBuffer(12);
 const session = {
   songIndex: 0,
   slideIndex: 0,
+  currentLyricIndex: 0,
   contentMode: "song",
   sermonSlideIndex: 0,
   isPlaying: false,
@@ -52,9 +54,7 @@ function parseFiniteNumber(value, fallback = 0) {
 
 function getNetworkUrls(serverPort) {
   const entries = Object.values(os.networkInterfaces()).flatMap((addresses) =>
-    (addresses || []).filter(
-      (address) => address.family === "IPv4" && !address.internal
-    )
+    (addresses || []).filter((address) => address.family === "IPv4" && !address.internal)
   );
 
   return entries.map((address) => `http://${address.address}:${serverPort}`);
@@ -76,66 +76,65 @@ function getCurrentSong(library) {
   return currentSlug ? library.songs[currentSlug] ?? null : null;
 }
 
+function getCurrentLyrics(library) {
+  return getCurrentSong(library)?.lyricLines ?? [];
+}
+
+function syncDerivedSongState(library) {
+  const song = getCurrentSong(library);
+  const lyrics = song?.lyricLines ?? [];
+  const maxDuration = Math.max(song?.duration ?? 0, session.duration ?? 0, 0);
+
+  session.duration = clamp(Number.isFinite(song?.duration) ? song.duration : session.duration, 0, 60 * 60 * 4);
+  session.playbackPosition = clamp(Number.isFinite(session.playbackPosition) ? session.playbackPosition : 0, 0, maxDuration);
+  session.currentLyricIndex = getLyricIndexForTime(lyrics, session.playbackPosition);
+  session.slideIndex = session.currentLyricIndex;
+}
+
 async function getSermonSlides() {
   try {
     const raw = await fs.readFile(SERMON_SLIDES_FILE, "utf-8");
     const data = JSON.parse(raw);
-    const title = typeof data.title === "string" ? data.title : "講道";
+    const title = typeof data.title === "string" ? data.title : "讲道";
     const list = Array.isArray(data.slides) ? data.slides : [];
-    const slides = list.map((s) => (typeof s === "string" ? { url: s } : { url: s?.url ?? "" })).filter((s) => s.url);
+    const slides = list
+      .map((slide) => (typeof slide === "string" ? { url: slide } : { url: slide?.url ?? "" }))
+      .filter((slide) => slide.url);
     return { title, slides };
   } catch {
-    return { title: "講道", slides: [] };
+    return { title: "讲道", slides: [] };
   }
-}
-
-function getCurrentSlideCount(library, sermonSlides = []) {
-  if (session.contentMode === "sermon") {
-    return Math.max(sermonSlides.length, 1);
-  }
-  const currentSong = getCurrentSong(library);
-  return currentSong?.slides?.length ?? currentSong?.lyrics?.length ?? 1;
 }
 
 function normalizeSession(library, sermonSlideCount = 0) {
   const playlistLength = library.playlist?.length ?? 0;
 
-  if (session.contentMode === "sermon") {
-    session.sermonSlideIndex = clamp(session.sermonSlideIndex ?? 0, 0, Math.max(sermonSlideCount - 1, 0));
-    return;
-  }
-
   if (playlistLength === 0) {
     session.songIndex = 0;
     session.slideIndex = 0;
+    session.currentLyricIndex = 0;
     session.isPlaying = false;
     session.playbackPosition = 0;
     session.duration = 0;
-    return;
+  } else {
+    session.songIndex = clamp(session.songIndex, 0, playlistLength - 1);
+    session.volume = clamp(session.volume, 0, 1);
+    syncDerivedSongState(library);
   }
 
-  session.songIndex = clamp(session.songIndex, 0, playlistLength - 1);
-  const currentSong = getCurrentSong(library);
-  const slideLength = currentSong?.slides?.length ?? currentSong?.lyrics?.length ?? 1;
-  session.slideIndex = clamp(session.slideIndex, 0, Math.max(slideLength - 1, 0));
-  session.volume = clamp(session.volume, 0, 1);
-  session.duration = clamp(
-    Number.isFinite(currentSong?.duration) ? currentSong.duration : session.duration,
-    0,
-    60 * 60 * 4
-  );
-  session.playbackPosition = clamp(
-    Number.isFinite(session.playbackPosition) ? session.playbackPosition : 0,
-    0,
-    Math.max(session.duration, currentSong?.duration ?? 0, 0)
-  );
+  if (session.contentMode === "sermon") {
+    session.sermonSlideIndex = clamp(session.sermonSlideIndex ?? 0, 0, Math.max(sermonSlideCount - 1, 0));
+  }
 }
 
 function buildState(library) {
+  syncDerivedSongState(library);
+
   return {
     playlist: library.playlist,
     songIndex: session.songIndex,
     slideIndex: session.slideIndex,
+    currentLyricIndex: session.currentLyricIndex,
     contentMode: session.contentMode ?? "song",
     sermonSlideIndex: session.sermonSlideIndex ?? 0,
     isPlaying: session.isPlaying,
@@ -151,12 +150,7 @@ async function sendState(socket) {
   const library = await getSongLibrary();
   const sermon = await getSermonSlides();
   normalizeSession(library, sermon.slides.length);
-  socket.send(
-    JSON.stringify({
-      type: "state",
-      state: { ...buildState(library), sermon }
-    })
-  );
+  socket.send(JSON.stringify({ type: "state", state: { ...buildState(library), sermon } }));
 }
 
 async function broadcastState(wss, library) {
@@ -173,6 +167,34 @@ async function broadcastState(wss, library) {
       client.send(payload);
     }
   }
+}
+
+function seekToLyric(library, direction) {
+  const lyrics = getCurrentLyrics(library);
+  if (lyrics.length === 0) {
+    session.playbackPosition = 0;
+    session.currentLyricIndex = 0;
+    session.slideIndex = 0;
+    return 0;
+  }
+
+  const currentIndex = getLyricIndexForTime(lyrics, session.playbackPosition);
+  const nextIndex = clamp(currentIndex + (direction === "previous" ? -1 : 1), 0, lyrics.length - 1);
+  const nextTime = getLyricTime(lyrics, nextIndex);
+  session.playbackPosition = nextTime;
+  session.currentLyricIndex = nextIndex;
+  session.slideIndex = nextIndex;
+  return nextTime;
+}
+
+function seekToLyricIndex(library, index) {
+  const lyrics = getCurrentLyrics(library);
+  const nextIndex = clamp(parseFiniteNumber(index, 0), 0, Math.max(lyrics.length - 1, 0));
+  const nextTime = getLyricTime(lyrics, nextIndex);
+  session.playbackPosition = nextTime;
+  session.currentLyricIndex = nextIndex;
+  session.slideIndex = nextIndex;
+  return nextTime;
 }
 
 async function applyAction(message, library) {
@@ -205,11 +227,7 @@ async function applyAction(message, library) {
       break;
 
     case "setVolume":
-      session.volume = clamp(
-        parseFiniteNumber(message.value, session.volume),
-        0,
-        1
-      );
+      session.volume = clamp(parseFiniteNumber(message.value, session.volume), 0, 1);
       markCommand("setVolume", { value: session.volume });
       break;
 
@@ -220,9 +238,12 @@ async function applyAction(message, library) {
         session.sermonSlideIndex = clamp(session.sermonSlideIndex + 1, 0, count - 1);
         markCommand("nextSlide", { sermonSlideIndex: session.sermonSlideIndex });
       } else {
-        const slideCount = getCurrentSlideCount(library, []);
-        session.slideIndex = clamp(session.slideIndex + 1, 0, Math.max(slideCount - 1, 0));
-        markCommand("nextSlide", { slideIndex: session.slideIndex });
+        const nextTime = seekToLyric(library, "next");
+        markCommand("nextSlide", {
+          playbackPosition: nextTime,
+          currentLyricIndex: session.currentLyricIndex,
+          slideIndex: session.slideIndex
+        });
       }
       break;
     }
@@ -234,9 +255,12 @@ async function applyAction(message, library) {
         session.sermonSlideIndex = clamp(session.sermonSlideIndex - 1, 0, count - 1);
         markCommand("previousSlide", { sermonSlideIndex: session.sermonSlideIndex });
       } else {
-        const slideCount = getCurrentSlideCount(library, []);
-        session.slideIndex = clamp(session.slideIndex - 1, 0, Math.max(slideCount - 1, 0));
-        markCommand("previousSlide", { slideIndex: session.slideIndex });
+        const nextTime = seekToLyric(library, "previous");
+        markCommand("previousSlide", {
+          playbackPosition: nextTime,
+          currentLyricIndex: session.currentLyricIndex,
+          slideIndex: session.slideIndex
+        });
       }
       break;
     }
@@ -245,23 +269,16 @@ async function applyAction(message, library) {
       if (session.contentMode === "sermon") {
         const sermon = await getSermonSlides();
         const count = Math.max(sermon.slides.length, 1);
-        session.sermonSlideIndex = clamp(
-          parseFiniteNumber(message.value, 0),
-          0,
-          count - 1
-        );
+        session.sermonSlideIndex = clamp(parseFiniteNumber(message.value, 0), 0, count - 1);
         markCommand("setSlide", {
           sermonSlideIndex: session.sermonSlideIndex,
           origin: typeof message.origin === "string" ? message.origin : "remote"
         });
       } else {
-        const slideCount = getCurrentSlideCount(library, []);
-        session.slideIndex = clamp(
-          parseFiniteNumber(message.value, 0),
-          0,
-          Math.max(slideCount - 1, 0)
-        );
+        const nextTime = seekToLyricIndex(library, message.value);
         markCommand("setSlide", {
+          playbackPosition: nextTime,
+          currentLyricIndex: session.currentLyricIndex,
           slideIndex: session.slideIndex,
           origin: typeof message.origin === "string" ? message.origin : "remote"
         });
@@ -270,9 +287,8 @@ async function applyAction(message, library) {
     }
 
     case "setContentMode": {
-      const mode = message.value === "sermon" ? "sermon" : "song";
-      session.contentMode = mode;
-      if (mode === "sermon") {
+      session.contentMode = message.value === "sermon" ? "sermon" : "song";
+      if (session.contentMode === "sermon") {
         const sermon = await getSermonSlides();
         session.sermonSlideIndex = clamp(session.sermonSlideIndex ?? 0, 0, Math.max(sermon.slides.length - 1, 0));
       }
@@ -282,33 +298,30 @@ async function applyAction(message, library) {
 
     case "nextSong": {
       const playlistLength = library.playlist?.length ?? 0;
-      session.songIndex =
-        playlistLength > 0 ? (session.songIndex + 1) % playlistLength : 0;
-      session.slideIndex = 0;
+      session.songIndex = playlistLength > 0 ? (session.songIndex + 1) % playlistLength : 0;
       session.playbackPosition = 0;
-      session.duration = getCurrentSong(library)?.duration ?? 0;
-      markCommand("nextSong", { songIndex: session.songIndex });
+      syncDerivedSongState(library);
+      markCommand("nextSong", { songIndex: session.songIndex, playbackPosition: session.playbackPosition });
       break;
     }
 
     case "selectSong": {
       const playlistLength = library.playlist?.length ?? 0;
-      session.songIndex = clamp(
-        parseFiniteNumber(message.value, 0),
-        0,
-        Math.max(playlistLength - 1, 0)
-      );
-      session.slideIndex = 0;
+      session.songIndex = clamp(parseFiniteNumber(message.value, 0), 0, Math.max(playlistLength - 1, 0));
       session.playbackPosition = 0;
-      session.duration = getCurrentSong(library)?.duration ?? 0;
-      markCommand("selectSong", { songIndex: session.songIndex });
+      syncDerivedSongState(library);
+      markCommand("selectSong", { songIndex: session.songIndex, playbackPosition: session.playbackPosition });
       break;
     }
 
     case "restartSong":
-      session.slideIndex = 0;
       session.playbackPosition = 0;
-      markCommand("restartSong", { songIndex: session.songIndex, slideIndex: 0 });
+      syncDerivedSongState(library);
+      markCommand("restartSong", {
+        songIndex: session.songIndex,
+        playbackPosition: session.playbackPosition,
+        currentLyricIndex: session.currentLyricIndex
+      });
       break;
 
     case "seekTo":
@@ -317,15 +330,17 @@ async function applyAction(message, library) {
         0,
         Math.max(session.duration, getCurrentSong(library)?.duration ?? 0, 0)
       );
-      markCommand("seekTo", { value: session.playbackPosition });
+      syncDerivedSongState(library);
+      markCommand("seekTo", {
+        value: session.playbackPosition,
+        currentLyricIndex: session.currentLyricIndex,
+        slideIndex: session.slideIndex
+      });
       break;
 
     case "syncPlayback": {
       const nextDuration = parseFiniteNumber(message.duration, NaN);
-      const nextPosition = parseFiniteNumber(
-        message.value ?? message.playbackPosition,
-        NaN
-      );
+      const nextPosition = parseFiniteNumber(message.value ?? message.playbackPosition, NaN);
 
       if (Number.isFinite(nextDuration) && nextDuration >= 0) {
         session.duration = clamp(nextDuration, 0, 60 * 60 * 4);
@@ -339,13 +354,7 @@ async function applyAction(message, library) {
         session.isPlaying = message.isPlaying;
       }
 
-      if (Number.isFinite(parseFiniteNumber(message.slideIndex, NaN))) {
-        session.slideIndex = clamp(
-          parseFiniteNumber(message.slideIndex, 0),
-          0,
-          Math.max(getCurrentSlideCount(library) - 1, 0)
-        );
-      }
+      syncDerivedSongState(library);
       break;
     }
 
@@ -361,11 +370,9 @@ function getContentType(filename) {
   if (filename.endsWith(".wav")) {
     return "audio/wav";
   }
-
   if (filename.endsWith(".jpg") || filename.endsWith(".jpeg")) {
     return "image/jpeg";
   }
-
   return "application/octet-stream";
 }
 
@@ -422,10 +429,7 @@ await app.prepare();
 
 const server = createServer(async (req, res) => {
   try {
-    const requestUrl = new URL(
-      req.url ?? "/",
-      `http://${req.headers.host ?? `localhost:${port}`}`
-    );
+    const requestUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? `localhost:${port}`}`);
 
     if (requestUrl.pathname.startsWith("/media/")) {
       await serveMedia(requestUrl.pathname, res);
@@ -459,10 +463,7 @@ wss.on("connection", async (socket) => {
 });
 
 server.on("upgrade", (request, socket, head) => {
-  const requestUrl = new URL(
-    request.url ?? "/",
-    `http://${request.headers.host ?? `localhost:${port}`}`
-  );
+  const requestUrl = new URL(request.url ?? "/", `http://${request.headers.host ?? `localhost:${port}`}`);
 
   if (requestUrl.pathname !== "/ws") {
     socket.destroy();
@@ -483,8 +484,8 @@ server.listen(port, hostname, async () => {
     const library = await getSongLibrary();
     const list = library?.playlist ?? [];
     console.log(`歌单：${list.length} 首`, list.length ? list : "");
-  } catch (e) {
-    console.warn("歌单加载失败:", e?.message ?? e);
+  } catch (error) {
+    console.warn("歌单加载失败:", error?.message ?? error);
   }
 
   for (const url of getNetworkUrls(port)) {
@@ -492,7 +493,7 @@ server.listen(port, hostname, async () => {
   }
 
   console.log("页面入口：");
-  console.log(`  投影屏幕： http://localhost:${port}/present`);
+  console.log(`  直播窗口： http://localhost:${port}/present`);
   console.log(`  手机遥控： http://localhost:${port}/remote`);
   console.log("");
 });

@@ -1,45 +1,43 @@
 #!/usr/bin/env node
-/**
- * MP3 转歌词并与时间轴同步
- * 使用 Whisper 识别音频得到时间轴；可选 --lyrics-from-ai：先用 AI 获取准确歌词，再按切段时间按比例分配到每页（歌词 100% 为参考原文）。
- * 可选 --ai-polish：仅用 AI 修正同音错字（未用 --lyrics-from-ai 时）。
- *
- * 依赖：Python 3.8+、openai-whisper、ffmpeg；--lyrics-from-ai 需 OPENAI_API_KEY（.env.local）
- */
-import { readFile, writeFile, stat } from "fs/promises";
+import { readFile, stat, writeFile } from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
-import { spawnSync } from "child_process";
-import { execFileSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
+import { serializeLrc } from "../lib/lyrics-engine.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, "..");
 const SONGS_DIR = path.join(ROOT_DIR, "songs");
 const AUDIO_FILE = "audio.mp3";
+const LYRICS_TEXT_FILE = "lyrics.txt";
+const LRC_OUTPUT_FILE = "lyrics.lrc";
+const TRANSCRIPT_FILE = "whisper-transcript.json";
+const GEMINI_ALIGNMENT_FILE = "gemini-alignment.json";
+const GPT_VALIDATION_FILE = "gpt-validation.json";
+
+const WHISPER_MODEL = "large-v3-turbo";
+const GEMINI_MODEL = "gemini-2.0-flash";
+const GPT_MODEL = "gpt-5.4";
 
 async function loadEnvLocal() {
   try {
-    const p = path.join(ROOT_DIR, ".env.local");
-    const content = await readFile(p, "utf8");
+    const envPath = path.join(ROOT_DIR, ".env.local");
+    const content = await readFile(envPath, "utf8");
     for (const line of content.split("\n")) {
-      const t = line.trim();
-      if (!t || t.startsWith("#")) continue;
-      const eq = t.indexOf("=");
-      if (eq > 0) {
-        const key = t.slice(0, eq).trim();
-        let val = t.slice(eq + 1).trim();
-        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
-          val = val.slice(1, -1);
-        process.env[key] = val;
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const index = trimmed.indexOf("=");
+      if (index <= 0) continue;
+      const key = trimmed.slice(0, index).trim();
+      let value = trimmed.slice(index + 1).trim();
+      if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+        value = value.slice(1, -1);
       }
+      process.env[key] = value;
     }
-  } catch (_) {}
+  } catch {}
 }
-
-const DEFAULT_MODEL = "base";
-const LINES_PER_SLIDE = 4;
-const MAX_SLIDE_DURATION = 25;
 
 function parseArgs(argv) {
   const args = {};
@@ -68,280 +66,228 @@ function assertSafeSlug(slug) {
 function readAudioDuration(audioPath) {
   try {
     const out = execFileSync("ffprobe", [
-      "-v", "error",
-      "-show_entries", "format=duration",
-      "-of", "default=noprint_wrappers=1:nokey=1",
+      "-v",
+      "error",
+      "-show_entries",
+      "format=duration",
+      "-of",
+      "default=noprint_wrappers=1:nokey=1",
       audioPath
     ]);
-    const d = Number(out.toString().trim());
-    if (Number.isFinite(d) && d > 0) return Number(d.toFixed(3));
+    const duration = Number(out.toString().trim());
+    if (Number.isFinite(duration) && duration > 0) {
+      return Number(duration.toFixed(3));
+    }
   } catch {}
   return null;
 }
 
-/**
- * 将 Whisper 的 segments 按「每页约 N 行」合并：每个 segment 视为 1 行，每满 N 行一页；超长单页会按时长再拆
- */
-function segmentsToSlides(segments, linesPerSlide = LINES_PER_SLIDE) {
-  if (!Array.isArray(segments) || segments.length === 0) {
-    return [];
-  }
+function parseJsonResponse(text) {
+  const cleaned = String(text || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "");
+  return JSON.parse(cleaned);
+}
 
-  const normalized = segments
-    .map((s) => ({
-      start: Number(s.start),
-      end: Number(s.end),
-      text: String(s.text ?? "").trim()
+function normalizeLyricText(text) {
+  return String(text || "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeSegments(data) {
+  const segments = Array.isArray(data?.segments) ? data.segments : [];
+  return segments
+    .map((segment, index) => ({
+      id: index,
+      start: Number(segment.start),
+      end: Number(segment.end),
+      text: normalizeLyricText(segment.text)
     }))
-    .filter((s) => Number.isFinite(s.start) && s.text.length > 0);
+    .filter((segment) => Number.isFinite(segment.start) && Number.isFinite(segment.end) && segment.text);
+}
 
-  if (normalized.length === 0) return [];
+function normalizeAlignedEntries(items) {
+  return (Array.isArray(items) ? items : [])
+    .map((item, index) => ({
+      id: index,
+      startTime: Number(item.startTime ?? item.time ?? item.start ?? 0),
+      text: normalizeLyricText(item.text)
+    }))
+    .filter((item) => Number.isFinite(item.startTime) && item.startTime >= 0 && item.text)
+    .sort((a, b) => a.startTime - b.startTime)
+    .map((item, index) => ({ ...item, id: index, startTime: Number(item.startTime.toFixed(3)) }));
+}
 
+function buildSlidesFromEntries(entries, linesPerSlide) {
+  const size = Math.max(1, Number(linesPerSlide) || 4);
   const slides = [];
-  let lines = [];
-  let slideStart = normalized[0].start;
-
-  for (let i = 0; i < normalized.length; i += 1) {
-    const seg = normalized[i];
-    lines.push(seg.text);
-    const duration = seg.end - slideStart;
-    const isLast = i === normalized.length - 1;
-    const fullPage = lines.length >= linesPerSlide;
-    const overDuration = duration >= MAX_SLIDE_DURATION;
-    const shouldEmit = isLast || fullPage || overDuration;
-
-    if (shouldEmit && lines.length > 0) {
-      slides.push({
-        text: lines.join("\n"),
-        startTime: Number(slideStart.toFixed(3))
-      });
-      lines = [];
-      if (!isLast) slideStart = normalized[i + 1].start;
-    }
+  for (let i = 0; i < entries.length; i += size) {
+    const chunk = entries.slice(i, i + size);
+    if (chunk.length === 0) continue;
+    slides.push({
+      text: chunk.map((entry) => entry.text).join("\n"),
+      startTime: chunk[0].startTime,
+      endTime: chunk[chunk.length - 1]?.startTime ?? chunk[0].startTime
+    });
   }
-
   if (slides.length > 0 && slides[0].startTime !== 0) {
     slides[0].startTime = 0;
   }
   return slides;
 }
 
-function runWhisper(audioPath, outputDir, model, language) {
-  const args = [
-    audioPath,
-    "--output_dir", outputDir,
-    "--output_format", "json",
-    "--model", model
+function runMlxWhisper(audioPath, outputPath, language) {
+  const script = String.raw`
+import json
+import sys
+from mlx_whisper import transcribe
+
+audio_path = sys.argv[1]
+out_path = sys.argv[2]
+language = sys.argv[3] or None
+result = transcribe(
+    audio_path,
+    path_or_hf_repo="${WHISPER_MODEL}",
+    language=language,
+    word_timestamps=False,
+)
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(result, fh, ensure_ascii=False, indent=2)
+`;
+
+  const pythonCandidates = [
+    path.join(ROOT_DIR, ".venv", "bin", "python"),
+    "python3",
+    "python"
   ];
-  if (language) args.push("--language", language);
 
-  const venvPython = path.join(ROOT_DIR, ".venv", "bin", "python");
-  const venvWhisper = path.join(ROOT_DIR, ".venv", "bin", "whisper");
+  let lastError = "";
+  for (const python of pythonCandidates) {
+    const result = spawnSync(python, ["-c", script, audioPath, outputPath, language || ""], {
+      stdio: "pipe",
+      encoding: "utf8",
+      cwd: ROOT_DIR
+    });
 
-  let result = spawnSync(venvWhisper, args, { stdio: "pipe", encoding: "utf8" });
-  if (result.status === 127 || result.error?.code === "ENOENT") {
-    result = spawnSync(venvPython, ["-m", "whisper", ...args], { stdio: "pipe", encoding: "utf8" });
-  }
-  if (result.status === 127 || result.error?.code === "ENOENT") {
-    result = spawnSync("whisper", args, { stdio: "pipe", encoding: "utf8" });
-  }
-  if (result.status === 127 || result.error?.code === "ENOENT") {
-    result = spawnSync("python3", ["-m", "whisper", ...args], { stdio: "pipe", encoding: "utf8" });
-  }
-  if (result.status === 127 || result.error?.code === "ENOENT") {
-    result = spawnSync("python", ["-m", "whisper", ...args], { stdio: "pipe", encoding: "utf8" });
+    if (result.status === 0) {
+      return;
+    }
+
+    lastError = (result.stderr || result.stdout || "").trim() || `exit ${result.status}`;
   }
 
-  if (result.status !== 0) {
-    const err = (result.stderr || result.stdout || "").trim();
-    throw new Error(`Whisper 识别失败: ${err || `exit ${result.status}`}`);
-  }
+  throw new Error(`MLX Whisper 转写失败: ${lastError}`);
 }
 
-/**
- * 通过 AI 获取歌曲的准确歌词（敬拜诗歌通行版本）。
- * 需要 OPENAI_API_KEY。
- */
-function looksLikeRefusal(text) {
-  const t = (text || "").trim();
-  return /抱歉|无法提供|不能提供|版权|受版权保护|无法直接提供/i.test(t) || t.startsWith("我");
+async function callGeminiAlignment(apiKey, lyricsText, segments) {
+  const prompt = [
+    "You align worship-song lyrics to transcript timestamps.",
+    "Return JSON only.",
+    "Output format: [{\"startTime\":12.34,\"text\":\"lyric line\"}]",
+    "Rules:",
+    "- Use the provided lyrics text as the canonical wording.",
+    "- Use transcript timestamps only for timing.",
+    "- One output item per lyric line.",
+    "- Preserve lyric order exactly.",
+    "- startTime must be seconds as numbers.",
+    "- Do not include commentary.",
+    "Lyrics text:",
+    lyricsText,
+    "Transcript segments JSON:",
+    JSON.stringify(segments)
+  ].join("\n");
+
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: "application/json"
+        }
+      })
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error(`Gemini 对齐失败 ${response.status}: ${(await response.text()).slice(0, 300)}`);
+  }
+
+  const data = await response.json();
+  const text = data?.candidates?.[0]?.content?.parts?.map((part) => part.text || "").join("\n") || "";
+  return parseJsonResponse(text);
 }
 
-async function getLyricsFromAI(title, artist = "") {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) throw new Error("未设置 OPENAI_API_KEY，无法获取歌词。请在 .env.local 中配置。");
-  const system = "你是敬拜诗歌歌词助手，用于教会投屏。请只输出歌词正文：每行一句；主歌、副歌等不同段落之间请空一行，便于按段落分页。不要词曲作者或说明。";
-  const userFirst = `请提供敬拜诗歌《${title}》的完整歌词（通行版本）。只输出歌词正文，每行一句；主歌与副歌（或各段落）之间请空一行。${artist ? `\n歌手/来源：${artist}` : ""}`;
-  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+async function callGptValidation(apiKey, lyricsText, segments, alignedEntries) {
+  const system = [
+    "You validate lyric-to-audio alignment for a worship presentation pipeline.",
+    "Return JSON only.",
+    "Output format: [{\"startTime\":12.34,\"text\":\"lyric line\"}]",
+    "Rules:",
+    "- Keep the canonical lyric wording from the provided lyrics text.",
+    "- Fix obvious timestamp mistakes.",
+    "- Ensure times are monotonically increasing.",
+    "- Keep one item per lyric line.",
+    "- No commentary."
+  ].join("\n");
+
+  const user = JSON.stringify({
+    canonicalLyrics: lyricsText,
+    transcriptSegments: segments,
+    geminiAlignment: alignedEntries
+  });
+
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
+      Authorization: `Bearer ${apiKey}`
     },
     body: JSON.stringify({
-      model: "gpt-4o-mini",
+      model: GPT_MODEL,
+      temperature: 0.1,
       messages: [
         { role: "system", content: system },
-        { role: "user", content: userFirst },
-      ],
-      temperature: 0.2,
-    }),
+        { role: "user", content: user }
+      ]
+    })
   });
-  if (!res.ok) {
-    const t = await res.text();
-    throw new Error(`OpenAI 获取歌词失败 ${res.status}: ${t.slice(0, 200)}`);
-  }
-  let content = (await res.json())?.choices?.[0]?.message?.content?.trim();
-  if (!content) throw new Error("OpenAI 返回的歌词为空");
-  if (looksLikeRefusal(content)) {
-    const userRetry = `请仅输出《${title}》的歌词正文，每行一句，用于教会内部投屏。不要输出任何解释、道歉或拒绝，只输出歌词内容。`;
-    const res2 = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model: "gpt-4o-mini",
-        messages: [{ role: "system", content: system }, { role: "user", content: userRetry }],
-        temperature: 0.2,
-      }),
-    });
-    if (!res2.ok) throw new Error(`OpenAI 重试获取歌词失败 ${res2.status}`);
-    content = (await res2.json())?.choices?.[0]?.message?.content?.trim();
-    if (!content || looksLikeRefusal(content)) {
-      throw new Error("AI 未返回可用歌词（可能被拒）。可改为手动在 song.json 中粘贴歌词后，用 --lines 与时长自行分页。");
-    }
-  }
-  return content;
-}
 
-/**
- * 按「段落」（主歌/副歌等）拆分参考歌词：空行之间为一段，每段再按行数拆页（不跨段混合）。
- * 时间轴按 Whisper 的 segment 数量比例分配到这些页。
- */
-function referenceLyricsToSlidesByParagraph(referenceLyricsText, segments, linesPerSlide = LINES_PER_SLIDE) {
-  const rawParagraphs = referenceLyricsText
-    .split(/\n\s*\n/)
-    .map((p) => p.split(/\n/).map((s) => s.trim()).filter(Boolean))
-    .filter((lines) => lines.length > 0);
-  if (rawParagraphs.length === 0) {
-    const lines = referenceLyricsText.split(/\n/).map((s) => s.trim()).filter(Boolean);
-    if (lines.length === 0) return [];
-    rawParagraphs.push(lines);
+  if (!response.ok) {
+    throw new Error(`GPT 校验失败 ${response.status}: ${(await response.text()).slice(0, 300)}`);
   }
 
-  const slideTexts = [];
-  for (const paragraph of rawParagraphs) {
-    for (let i = 0; i < paragraph.length; i += linesPerSlide) {
-      const chunk = paragraph.slice(i, i + linesPerSlide);
-      if (chunk.length) slideTexts.push(chunk.join("\n"));
-    }
-  }
-  if (slideTexts.length === 0) return [];
-
-  const M = segments.length;
-  if (M === 0) return slideTexts.map((text) => ({ startTime: 0, text }));
-
-  const segStarts = segments.map((s) => Number(s.start));
-  return slideTexts.map((text, i) => {
-    const segIdx = Math.min(Math.floor((i / slideTexts.length) * M), M - 1);
-    return { startTime: segStarts[segIdx], text };
-  });
-}
-
-/**
- * 将「参考歌词」按 Whisper 的页数按比例分配到每一页。
- * 若歌词含段落（主歌/副歌空行分隔），则先按段落分页再对齐时间轴；否则按行数均分。
- */
-function distributeReferenceLyricsToSlides(referenceLyricsText, timingSlides, segments, linesPerSlide = LINES_PER_SLIDE) {
-  const hasParagraphs = /\n\s*\n/.test(referenceLyricsText.trim());
-  if (hasParagraphs && Array.isArray(segments) && segments.length > 0) {
-    return referenceLyricsToSlidesByParagraph(referenceLyricsText, segments, linesPerSlide);
-  }
-  const lines = referenceLyricsText
-    .split(/\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return timingSlides;
-  const M = timingSlides.length;
-  if (M === 0) return [];
-  const linesPerBlock = Math.max(1, Math.ceil(lines.length / M));
-  return timingSlides.map((t, i) => {
-    const startIdx = i * linesPerBlock;
-    const endIdx = Math.min(startIdx + linesPerBlock, lines.length);
-    const text = lines.slice(startIdx, endIdx).join("\n");
-    return { startTime: t.startTime, text: text || t.text };
-  });
-}
-
-/**
- * 使用 OpenAI 修正每页歌词的同音错字与用词，仅改 text，保留 startTime。
- * 需要环境变量 OPENAI_API_KEY（可放在项目根目录 .env.local）。
- */
-async function polishLyricsWithAI(slides) {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    console.warn("未设置 OPENAI_API_KEY，跳过 AI 润色。可在 .env.local 中配置。");
-    return slides;
-  }
-  const texts = slides.map((s) => s.text);
-  const system = `你是敬拜诗歌歌词校对助手。用户会给出按时间顺序的若干段歌词（来自语音识别，可能有同音错字）。
-请只做最小修正：纠正错别字、同音字，使每段通顺且符合常见敬拜/赞美诗用词。不要改句子顺序、不要合并或拆分段落。
-你必须返回一个 JSON 数组，长度与输入完全一致，每项对应一段修正后的整段文字（可含换行）。不要输出任何其他说明或 markdown 标记，只输出一个 JSON 数组。`;
-  const user = `请修正以下 ${texts.length} 段歌词，只输出一个 JSON 数组：\n${JSON.stringify(texts, null, 0)}`;
-
-  const res = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: "gpt-4o-mini",
-      messages: [{ role: "system", content: system }, { role: "user", content: user }],
-      temperature: 0.2,
-    }),
-  });
-  if (!res.ok) {
-    const t = await res.text();
-    throw new Error(`OpenAI 请求失败 ${res.status}: ${t.slice(0, 200)}`);
-  }
-  const json = await res.json();
-  const content = json?.choices?.[0]?.message?.content?.trim();
-  if (!content) throw new Error("OpenAI 返回内容为空");
-
-  let corrected;
-  try {
-    const cleaned = content.replace(/^```\w*\n?|\n?```$/g, "").trim();
-    corrected = JSON.parse(cleaned);
-  } catch (_) {
-    throw new Error("AI 返回的不是合法 JSON，无法解析");
-  }
-  if (!Array.isArray(corrected) || corrected.length !== slides.length) {
-    console.warn(`AI 返回段落数 ${corrected?.length ?? 0} 与原文 ${slides.length} 不一致，跳过润色。`);
-    return slides;
-  }
-  return slides.map((s, i) => ({ ...s, text: String(corrected[i] ?? s.text).trim() || s.text }));
+  const data = await response.json();
+  const text = data?.choices?.[0]?.message?.content || "";
+  return parseJsonResponse(text);
 }
 
 function usage() {
   console.log(`
-MP3 转歌词并与时间轴同步（依赖 Whisper）
+AI 预处理：MP3 → Whisper timestamps → Gemini alignment → GPT validation → lyrics.lrc
 
 用法:
   node scripts/mp3-to-lyrics.mjs --slug <歌曲目录名> [选项]
 
 选项:
-  --slug      必填，songs/ 下的目录名（如 youtube-demo）
-  --lines     可选，每页歌词行数，默认 4
-  --model     可选，Whisper 模型: tiny|base|small|medium|large，默认 base
-  --language  可选，如 zh（中文）、en（英文），不传则自动检测
-  --ai-polish      可选，使用 OpenAI 修正同音错字，需 OPENAI_API_KEY
-  --lyrics-from-ai 可选，先用 AI 获取准确歌词，再按 Whisper 切段时间按比例分配到每页（推荐）
+  --slug      必填，songs/ 下的目录名
+  --lyrics    可选，歌词文本路径；默认 songs/<slug>/lyrics.txt
+  --language  可选，语种代码，如 zh / en
+  --lines     可选，同时生成 song.json slides 时每页几行，默认 4
 
-依赖:
-  pip install openai-whisper
-  ffmpeg 已安装
+环境变量:
+  GEMINI_API_KEY
+  OPENAI_API_KEY
 
-完成后会更新该歌曲的 song.json，保留 title/artist/duration，替换 slides 为识别出的歌词与时间轴。
+说明:
+  - AI 只在预处理阶段运行
+  - 播放阶段只读取 audio.currentTime 与 lyrics.lrc
+  - 输出文件: songs/<slug>/lyrics.lrc
 `);
 }
 
@@ -353,71 +299,66 @@ async function main() {
     return;
   }
 
-  const slug = assertSafeSlug(String(args.slug ?? ""));
-  const linesPerSlide = Math.max(1, parseInt(String(args.lines || LINES_PER_SLIDE), 10) || LINES_PER_SLIDE);
-  const model = String(args.model || DEFAULT_MODEL).toLowerCase();
-  const language = args.language ? String(args.language).trim() : null;
-
+  const slug = assertSafeSlug(String(args.slug || ""));
+  const linesPerSlide = Math.max(1, parseInt(String(args.lines || 4), 10) || 4);
+  const language = args.language ? String(args.language).trim() : "";
   const songDir = path.join(SONGS_DIR, slug);
   const audioPath = path.join(songDir, AUDIO_FILE);
   const manifestPath = path.join(songDir, "song.json");
+  const lyricsPath = args.lyrics ? path.resolve(String(args.lyrics)) : path.join(songDir, LYRICS_TEXT_FILE);
+  const transcriptPath = path.join(songDir, TRANSCRIPT_FILE);
+  const geminiPath = path.join(songDir, GEMINI_ALIGNMENT_FILE);
+  const gptPath = path.join(songDir, GPT_VALIDATION_FILE);
+  const lrcPath = path.join(songDir, LRC_OUTPUT_FILE);
 
   await stat(audioPath);
+  await stat(lyricsPath);
+
+  const geminiKey = process.env.GEMINI_API_KEY;
+  const openaiKey = process.env.OPENAI_API_KEY;
+  if (!geminiKey) throw new Error("缺少 GEMINI_API_KEY，无法执行对齐。");
+  if (!openaiKey) throw new Error("缺少 OPENAI_API_KEY，无法执行 GPT 校验。");
+
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  const lyricsText = (await readFile(lyricsPath, "utf8")).trim();
+  if (!lyricsText) throw new Error("歌词文本为空，无法对齐。");
 
-  let fullLyrics = null;
-  if (args["lyrics-from-ai"]) {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) throw new Error("--lyrics-from-ai 需配置 OPENAI_API_KEY（.env.local）");
-    console.log("正在通过 AI 获取准确歌词…");
-    fullLyrics = await getLyricsFromAI(manifest.title || "", manifest.artist || "");
-  }
+  console.log("1/4 正在用 MLX Whisper large-v3-turbo 转写音频…");
+  runMlxWhisper(audioPath, transcriptPath, language);
+  const transcript = JSON.parse(await readFile(transcriptPath, "utf8"));
+  const segments = normalizeSegments(transcript);
+  if (segments.length === 0) throw new Error("Whisper 未生成有效时间戳段落。");
 
-  console.log("正在用 Whisper 识别音频（可能需要几分钟）…");
-  runWhisper(audioPath, songDir, model, language);
+  console.log("2/4 正在用 Gemini Flash 对齐歌词…");
+  const geminiAlignment = normalizeAlignedEntries(await callGeminiAlignment(geminiKey, lyricsText, segments));
+  if (geminiAlignment.length === 0) throw new Error("Gemini 未返回可用对齐结果。");
+  await writeFile(geminiPath, `${JSON.stringify(geminiAlignment, null, 2)}\n`, "utf8");
 
-  const jsonBase = path.basename(audioPath, path.extname(audioPath));
-  const jsonPath = path.join(songDir, `${jsonBase}.json`);
-  const raw = await readFile(jsonPath, "utf8");
-  const data = JSON.parse(raw);
-  const segments = data.segments ?? [];
+  console.log("3/4 正在用 GPT-5.4 校验时间轴…");
+  const validatedAlignment = normalizeAlignedEntries(
+    await callGptValidation(openaiKey, lyricsText, segments, geminiAlignment)
+  );
+  if (validatedAlignment.length === 0) throw new Error("GPT 未返回可用校验结果。");
+  await writeFile(gptPath, `${JSON.stringify(validatedAlignment, null, 2)}\n`, "utf8");
 
-  let slides;
-  if (args["lyrics-from-ai"] && fullLyrics && segments.length > 0) {
-    const timingSlides = segmentsToSlides(segments, linesPerSlide);
-    slides = distributeReferenceLyricsToSlides(fullLyrics, timingSlides, segments, linesPerSlide);
-    console.log("已按段落（主歌/副歌）与 Whisper 时间轴分配准确歌词");
-  } else {
-    slides = segmentsToSlides(segments, linesPerSlide);
-  }
-
-  if (slides.length === 0) {
-    throw new Error("未识别到有效段落，请检查音频或尝试 --model small");
-  }
-
-  if (!args["lyrics-from-ai"] && args["ai-polish"]) {
-    console.log("正在用 AI 润色歌词…");
-    slides = await polishLyricsWithAI(slides);
-  }
+  console.log("4/4 正在生成 lyrics.lrc …");
+  await writeFile(lrcPath, serializeLrc(validatedAlignment), "utf8");
 
   const duration = readAudioDuration(audioPath) ?? manifest.duration ?? null;
-  const updated = {
+  const updatedManifest = {
     ...manifest,
     duration,
-    slides
+    slides: buildSlidesFromEntries(validatedAlignment, linesPerSlide)
   };
-  await writeFile(manifestPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
+  await writeFile(manifestPath, `${JSON.stringify(updatedManifest, null, 2)}\n`, "utf8");
 
-  console.log("已更新 song.json");
-  console.log("歌词页数:", slides.length);
-  console.log("时长:", duration ?? "(未检测)");
-  console.log("可在投影端 /present 与遥控端 /remote 查看时间轴同步效果。");
+  console.log("预处理完成");
+  console.log(`LRC: ${lrcPath}`);
+  console.log(`歌词行数: ${validatedAlignment.length}`);
+  console.log(`时长: ${duration ?? "(未检测)"}`);
 }
 
-main().catch((err) => {
-  if (err.code === "ENOENT" || err.message?.includes("Whisper")) {
-    console.error("未找到 whisper。请安装: pip install openai-whisper");
-  }
-  console.error(err.message);
+main().catch((error) => {
+  console.error(error.message || error);
   process.exitCode = 1;
 });

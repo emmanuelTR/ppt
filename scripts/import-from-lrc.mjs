@@ -43,6 +43,41 @@ function parseArgs(argv) {
   return args;
 }
 
+function normalizeLyricText(text) {
+  if (!text) return "";
+
+  const normalized = String(text)
+    .replace(/^\uFEFF/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!normalized) return "";
+
+  const metadataPatterns = [
+    /^《.+》$/,
+    /^www\./i,
+    /^LRC制作[:：]/i,
+    /^专辑[:：]/,
+    /^演唱[:：]/,
+    /^作词[:：]/,
+    /^作曲[:：]/,
+    /^编曲[:：]/,
+    /^作曲\/编曲[:：]/,
+    /^录音[:：]/,
+    /^词[、,，\/]曲[:：]/,
+    /^.+\s-\s.+$/,
+    /^[A-Za-z0-9_-]+[_-].*$/,
+    /^\d+\s*[._-]?.*$/,
+    /制作$/
+  ];
+
+  if (metadataPatterns.some((pattern) => pattern.test(normalized))) {
+    return "";
+  }
+
+  return normalized.replace(/^(?:合|众|领|启|应|男|女|李|马)[:：]\s*/, "").trim();
+}
+
 function assertSafeSlug(slug) {
   if (!slug || !/^[a-z0-9-]+$/i.test(slug)) {
     throw new Error("`--slug` 只能包含字母、数字和连字符。");
@@ -111,7 +146,7 @@ function parseLrc(lrcText) {
       }
     }
 
-    const text = line.replace(timeTagRegex, "").trim();
+    const text = normalizeLyricText(line.replace(timeTagRegex, "").trim());
     if (!text || timestamps.length === 0) continue;
 
     for (const t of timestamps) {
